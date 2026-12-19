@@ -68,9 +68,15 @@ public sealed class SonosClient(HttpClient http)
         return new PlaybackTarget(target, group.Members.Where(m => m.Visible).Select(m => m.Name).ToArray());
     }
 
-    public async Task<SpeakerStatus> GetStatusAsync(Speaker selected, Speaker coordinator, CancellationToken ct)
+    public async Task<string> GetTransportStateAsync(Speaker coordinator, CancellationToken ct)
     {
         var transport = await InvokeAsync(coordinator, TRANSPORT, "GetTransportInfo", ct, ("InstanceID", "0"));
+        return Value(transport, "CurrentTransportState");
+    }
+
+    public async Task<SpeakerStatus> GetStatusAsync(Speaker selected, Speaker coordinator, CancellationToken ct)
+    {
+        var state = await GetTransportStateAsync(coordinator, ct);
         var position = await InvokeAsync(coordinator, TRANSPORT, "GetPositionInfo", ct, ("InstanceID", "0"));
         var volume = await InvokeAsync(selected, "RenderingControl", "GetVolume", ct, ("InstanceID", "0"), ("Channel", "Master"));
         var mute = await InvokeAsync(selected, "RenderingControl", "GetMute", ct, ("InstanceID", "0"), ("Channel", "Master"));
@@ -84,7 +90,7 @@ public sealed class SonosClient(HttpClient http)
                     item = LibraryItem.FromXml(element);
             } catch (XmlException) { }
         }
-        return new SpeakerStatus(Value(transport, "CurrentTransportState"), item?.Title ?? "(no track metadata)",
+        return new SpeakerStatus(state, item?.Title ?? "(no track metadata)",
             item?.Artist ?? "", item?.Album ?? "", Value(position, "RelTime"), Value(position, "TrackDuration"),
             Value(position, "TrackURI"), Value(volume, "CurrentVolume"), Value(mute, "CurrentMute") is "1" or "true");
     }
@@ -151,6 +157,17 @@ public sealed class SonosClient(HttpClient http)
         var item = XDocument.Parse(Value(response, "Result")).Root?.Elements().FirstOrDefault()
             ?? throw new SonosException("Library item no longer exists.");
         return LibraryItem.FromXml(item);
+    }
+
+    public async Task ClearQueueAsync(Speaker coordinator, CancellationToken ct)
+    {
+        try {
+            await InvokeAsync(coordinator, TRANSPORT, "RemoveAllTracksFromQueue", ct, ("InstanceID", "0"));
+        } catch (SonosException ex) when (ex.ErrorCode == "804") {
+            // A speaker may return 804 for an empty queue. Verify before proceeding.
+            if ((await BrowseAsync(coordinator, "Q:0", 0, 1, ct)).TotalMatches != 0)
+                throw;
+        }
     }
 
     public async Task PlayQueueAsync(Speaker coordinator, IReadOnlyList<LibraryItem> tracks, int startIndex, CancellationToken ct)

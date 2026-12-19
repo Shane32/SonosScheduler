@@ -44,6 +44,7 @@ public sealed class SonosServiceTests
         await worker.TickAsync(CancellationToken.None);
         var count = fixture.Http.Enqueued.Count;
         count.ShouldBe(3);
+        fixture.Http.Calls.ShouldContain("192.168.1.20:RemoveAllTracksFromQueue");
         (await fixture.Db.ScheduleRuns.SingleAsync()).Status.ShouldBe(ScheduleRunStatus.Completed);
         await worker.TickAsync(CancellationToken.None);
         fixture.Http.Enqueued.Count.ShouldBe(count);
@@ -79,20 +80,22 @@ public sealed class SonosServiceTests
     }
 
     [Fact]
-    public async Task DaySelectionQueuesAllTracksBeforeSeekingToTheSelectedTrack()
+    public async Task DaySelectionReplacesTheQueueAndSeeksToTheSelectedTrack()
     {
         using var fixture = new Fixture();
         await fixture.Db.SeedAsync<NetworkGroup>();
         fixture.Http.ExistingQueueCount = 5;
-        var result = await fixture.Service.PlaySelectionAsync([(1, 12)], 1, "S:root", "DayOfYearTrack", false,
+        var result = await fixture.Service.PlaySelectionAsync([(1, 12)], 1, "S:root", "DayOfYearTrack", true,
             DateTimeOffset.Parse("2026-08-01T08:00:00-04:00", CultureInfo.InvariantCulture), CancellationToken.None);
         result.ShouldBe("Started playback at track 2 of 3 in Kitchen.");
         fixture.Http.Enqueued.ShouldBe(["x-file-cifs://nas/first.mp3", "x-file-cifs://nas/second.mp3", "x-file-cifs://nas/third.mp3"]);
         fixture.Http.EnqueuedMetadata[1].ShouldContain("Second");
-        fixture.Http.SeekTargets.ShouldBe(["7"]);
-        var firstEnqueue = fixture.Http.Calls.IndexOf("192.168.1.20:AddURIToQueue");
-        firstEnqueue.ShouldBeGreaterThanOrEqualTo(0);
-        fixture.Http.Calls.Skip(firstEnqueue).Take(7).ShouldBe([
+        fixture.Http.SeekTargets.ShouldBe(["2"]);
+        var clear = fixture.Http.Calls.IndexOf("192.168.1.20:RemoveAllTracksFromQueue");
+        clear.ShouldBeGreaterThan(0);
+        fixture.Http.Calls[clear - 1].ShouldBe("192.168.1.20:GetTransportInfo");
+        fixture.Http.Calls.Skip(clear).Take(8).ShouldBe([
+            "192.168.1.20:RemoveAllTracksFromQueue",
             "192.168.1.20:AddURIToQueue", "192.168.1.20:AddURIToQueue", "192.168.1.20:AddURIToQueue",
             "192.168.1.20:SetAVTransportURI", "192.168.1.20:Seek", "192.168.1.20:SetPlayMode", "192.168.1.20:Play"
         ]);
@@ -110,6 +113,7 @@ public sealed class SonosServiceTests
 
         fixture.Http.Enqueued.ShouldBe(["x-file-cifs://nas/first.mp3", "x-file-cifs://nas/second.mp3", "x-file-cifs://nas/third.mp3"]);
         fixture.Http.SeekTargets.ShouldHaveSingleItem().ShouldBeOneOf("6", "7", "8");
+        fixture.Http.Calls.ShouldNotContain("192.168.1.20:RemoveAllTracksFromQueue");
     }
 
     [Fact]
@@ -124,6 +128,25 @@ public sealed class SonosServiceTests
         fixture.Http.Enqueued.ShouldBeEmpty();
         fixture.Http.Calls.ShouldNotContain(x => x.EndsWith("BecomeCoordinatorOfStandaloneGroup", StringComparison.Ordinal));
         fixture.Http.Calls.ShouldNotContain(x => x.EndsWith("SetVolume", StringComparison.Ordinal));
+        fixture.Http.Calls.ShouldNotContain(x => x.EndsWith("RemoveAllTracksFromQueue", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task IdleSchedulePreservesQueueWhenPlaybackStartsDuringPreparation()
+    {
+        using var fixture = new Fixture();
+        await fixture.Db.SeedAsync<NetworkGroup>();
+        fixture.Http.ExistingQueueCount = 5;
+        fixture.Http.TransportStates.Enqueue("STOPPED");
+        fixture.Http.TransportStates.Enqueue("STOPPED");
+        fixture.Http.TransportStates.Enqueue("PLAYING");
+
+        await Should.ThrowAsync<ClientError>(() => fixture.Service.PlaySelectionAsync([(1, 12)], 1, "S:root", "PlayAll", true,
+            DateTimeOffset.UtcNow, CancellationToken.None));
+
+        fixture.Http.Calls.ShouldNotContain("192.168.1.20:RemoveAllTracksFromQueue");
+        fixture.Http.ExistingQueueCount.ShouldBe(5);
+        fixture.Http.Enqueued.ShouldBeEmpty();
     }
 
     [Fact]
