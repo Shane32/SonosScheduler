@@ -196,7 +196,7 @@ public sealed class SonosService(AppDbContext db, SonosClient client, TimeProvid
                     var target = await ResolveTargetAsync(selected, group, ct);
                     var status = await client.GetStatusAsync(selected, target, ct);
                     ApplyStatus(row, status);
-                    if (!onlyIfIdle || status.State is "STOPPED" or "PAUSED_PLAYBACK" or "NO_MEDIA_PRESENT")
+                    if (!onlyIfIdle || IsIdle(status.State))
                         eligible.Add((selected, setting.Volume));
                 } catch (Exception ex) when (ConnectionError(ex, ct)) { row.IsOnline = false; }
             }
@@ -207,8 +207,7 @@ public sealed class SonosService(AppDbContext db, SonosClient client, TimeProvid
                 // Fresh state again immediately before changing this room.
                 if (onlyIfIdle) {
                     var target = await ResolveTargetAsync(member.Speaker, group, ct);
-                    var state = (await client.GetStatusAsync(member.Speaker, target, ct)).State;
-                    if (state is not ("STOPPED" or "PAUSED_PLAYBACK" or "NO_MEDIA_PRESENT"))
+                    if (!IsIdle(await client.GetTransportStateAsync(target, ct)))
                         throw new ClientError("Playback began while preparing the schedule. No further rooms will be changed.");
                 }
                 await ExtractAsync(member.Speaker, topology, selectedIds, ct);
@@ -219,11 +218,16 @@ public sealed class SonosService(AppDbContext db, SonosClient client, TimeProvid
             foreach (var member in eligible)
                 if (member.Volume is { } volume)
                     await client.SetVolumeAsync(member.Speaker, volume, ct);
+            if (onlyIfIdle && !IsIdle(await client.GetTransportStateAsync(coordinator, ct)))
+                throw new ClientError("Playback began while preparing the schedule. The queue was not replaced.");
+            await client.ClearQueueAsync(coordinator, ct);
             await client.PlayQueueAsync(coordinator, tracks, startIndex, ct);
             await RefreshCoreAsync(groupId, ct);
             return $"Started playback at track {startIndex + 1} of {tracks.Count} in {string.Join(", ", eligible.Select(x => x.Speaker.Name))}.";
         } finally { gate.Release(); }
     }
+
+    private static bool IsIdle(string state) => state is "STOPPED" or "PAUSED_PLAYBACK" or "NO_MEDIA_PRESENT";
 
     private async Task ExtractAsync(Speaker speaker, IReadOnlyList<SpeakerGroup> topology, HashSet<string> selected,
         CancellationToken ct)

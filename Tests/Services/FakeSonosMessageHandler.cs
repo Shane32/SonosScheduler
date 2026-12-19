@@ -11,6 +11,7 @@ internal sealed class FakeSonosMessageHandler : HttpMessageHandler
     public bool CombinedPlayingGroup { get; set; }
     public bool BadControlUrl { get; set; }
     public int ExistingQueueCount { get; set; }
+    public Queue<string> TransportStates { get; } = new();
     public List<string> Calls { get; } = [];
     public List<string> Enqueued { get; } = [];
     public List<string> EnqueuedMetadata { get; } = [];
@@ -33,6 +34,7 @@ internal sealed class FakeSonosMessageHandler : HttpMessageHandler
         string Arg(string name) =>
             body.Descendants().First(x => x.Name.LocalName == name).Value;
         var values = new List<XElement>();
+        XNamespace soap = "http://schemas.xmlsoap.org/soap/envelope/";
         switch (action) {
             case "GetZoneGroupState":
                 XElement Member(string name, string ip) =>
@@ -43,7 +45,9 @@ internal sealed class FakeSonosMessageHandler : HttpMessageHandler
                 values.Add(new("ZoneGroupState", groups.ToString()));
                 break;
             case "GetTransportInfo":
-                values.Add(new("CurrentTransportState", CombinedPlayingGroup ? "PLAYING" : "STOPPED"));
+                if (!TransportStates.TryDequeue(out var state))
+                    state = CombinedPlayingGroup ? "PLAYING" : "STOPPED";
+                values.Add(new("CurrentTransportState", state));
                 break;
             case "GetPositionInfo":
                 values.Add(new("TrackMetaData", ""));
@@ -56,6 +60,12 @@ internal sealed class FakeSonosMessageHandler : HttpMessageHandler
                 break;
             case "Browse":
                 var id = Arg("ObjectID");
+                if (id == "Q:0") {
+                    values.Add(new("Result", ""));
+                    values.Add(new("NumberReturned", 0));
+                    values.Add(new("TotalMatches", ExistingQueueCount + Enqueued.Count));
+                    break;
+                }
                 var metadata = Arg("BrowseFlag") == "BrowseMetadata";
                 var items = metadata
                     ? new[] { Item(id, "Folder", true) }
@@ -67,6 +77,18 @@ internal sealed class FakeSonosMessageHandler : HttpMessageHandler
                 values.Add(new("NumberReturned", items.Length));
                 values.Add(new("TotalMatches", items.Length));
                 break;
+            case "RemoveAllTracksFromQueue":
+                if (ExistingQueueCount + Enqueued.Count == 0) {
+                    var fault = new XElement(soap + "Fault", new XElement("detail",
+                        new XElement("UPnPError", new XElement("errorCode", "804"), new XElement("errorDescription", "UPnPError"))));
+                    var response = Response(new XElement(soap + "Envelope", new XElement(soap + "Body", fault)).ToString());
+                    response.StatusCode = HttpStatusCode.InternalServerError;
+                    return response;
+                }
+                ExistingQueueCount = 0;
+                Enqueued.Clear();
+                EnqueuedMetadata.Clear();
+                break;
             case "AddURIToQueue":
                 Enqueued.Add(Arg("EnqueuedURI"));
                 EnqueuedMetadata.Add(Arg("EnqueuedURIMetaData"));
@@ -76,7 +98,6 @@ internal sealed class FakeSonosMessageHandler : HttpMessageHandler
                 SeekTargets.Add(Arg("Target"));
                 break;
         }
-        XNamespace soap = "http://schemas.xmlsoap.org/soap/envelope/";
         return Response(new XElement(soap + "Envelope", new XElement(soap + "Body", new XElement(action + "Response", values))).ToString());
     }
     private static XElement Item(string id, string title, bool folder)
